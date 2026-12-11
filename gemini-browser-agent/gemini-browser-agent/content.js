@@ -17,12 +17,94 @@
     return id;
   }
 
+  function getSafeWindow(doc) {
+    return doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+  }
+
+  function getComputedStyleSafe(el) {
+    try {
+      const win = getSafeWindow(el?.ownerDocument) || (typeof window !== 'undefined' ? window : null);
+      if (win && typeof win.getComputedStyle === 'function') {
+        return win.getComputedStyle(el);
+      }
+    } catch (_) {}
+    return { display: 'block', visibility: 'visible', opacity: '1', cursor: 'default', overflowY: 'visible' };
+  }
+
+  // Collect main document, open Shadow DOM roots, and accessible same-origin iframe documents
+  function collectSearchRoots() {
+    const roots = [];
+    const seen = new Set();
+
+    function visit(root) {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      roots.push(root);
+
+      if (typeof root.querySelectorAll !== 'function') return;
+      try {
+        const all = root.querySelectorAll('*');
+        for (const el of all) {
+          if (el.shadowRoot) {
+            visit(el.shadowRoot);
+          }
+          const tag = getSafeTagName(el);
+          if (tag === 'iframe' || tag === 'frame') {
+            try {
+              const childDoc = el.contentDocument;
+              if (childDoc && childDoc.body) {
+                visit(childDoc);
+              }
+            } catch (_) {
+              // Cross-origin iframe; handled by background.js allFrames aggregation
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (typeof document !== 'undefined') {
+      visit(document);
+    }
+    return roots;
+  }
+
+  function querySelectorAllDeep(selector) {
+    const roots = collectSearchRoots();
+    const results = [];
+    const seen = new Set();
+    for (const root of roots) {
+      if (typeof root.querySelectorAll !== 'function') continue;
+      try {
+        const nodes = root.querySelectorAll(selector);
+        for (const node of nodes) {
+          if (!seen.has(node)) {
+            seen.add(node);
+            results.push(node);
+          }
+        }
+      } catch (_) {}
+    }
+    return results;
+  }
+
   function isVisible(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return false;
-    const style = window.getComputedStyle(el);
+    const style = getComputedStyleSafe(el);
     if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
     return true;
+  }
+
+  function isInViewport(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const win = getSafeWindow(el.ownerDocument);
+    const vpW = win?.innerWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280) || 1280;
+    const vpH = win?.innerHeight || (typeof window !== 'undefined' ? window.innerHeight : 720) || 720;
+    return rect.bottom > 0 && rect.top < vpH && rect.right > 0 && rect.left < vpW;
   }
 
   // Robust tag name extractor impervious to DOM clobbering (e.g. forms with <input name="tagName">)
@@ -399,6 +481,13 @@
     }
     if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) return true;
     if (el.hasAttribute && el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1') return true;
+    if (el.hasAttribute && (el.hasAttribute('onclick') || el.hasAttribute('aria-checked') || el.hasAttribute('aria-pressed') || el.hasAttribute('aria-expanded') || el.hasAttribute('aria-selected') || el.getAttribute('draggable') === 'true')) return true;
+    const tag2 = getSafeTagName(el);
+    if (tag2 === 'label' && (el.htmlFor || el.querySelector?.('input, select, textarea'))) return true;
+    try {
+      const style = getComputedStyleSafe(el);
+      if (style.cursor === 'pointer' && (el.innerText || el.getAttribute?.('aria-label') || el.getAttribute?.('title'))) return true;
+    } catch (_) {}
     return false;
   }
 
@@ -426,7 +515,7 @@
   }
 
   function extractElements() {
-    // Broad, generic interactive element selector (supports SPAs where <a> might not have href)
+    // Broad, generic interactive element selector (supports SPAs, LMS courses, quizzes, Shadow DOM & iframes)
     const selector = [
       'a',
       'button',
@@ -435,15 +524,25 @@
       'textarea',
       'summary',
       'details',
+      'label',
       '[role="button"]',
       '[role="link"]',
       '[role="checkbox"]',
+      '[role="radio"]',
+      '[role="switch"]',
       '[role="tab"]',
       '[role="searchbox"]',
       '[role="menuitem"]',
       '[role="option"]',
       '[role="combobox"]',
       '[role="code"]',
+      '[tabindex]:not([tabindex="-1"])',
+      '[onclick]',
+      '[aria-checked]',
+      '[aria-pressed]',
+      '[aria-expanded]',
+      '[aria-selected]',
+      '[draggable="true"]',
       '[contenteditable="true"]',
       '.monaco-editor',
       '.cm-editor',
@@ -452,11 +551,22 @@
       '[data-mode-id]'
     ].join(', ');
 
-    const nodes = Array.from(document.querySelectorAll(selector));
-    return nodes
-      .filter(isVisible)
-      .slice(0, 200)
-      .map((el) => {
+    const nodes = querySelectorAllDeep(selector);
+    const visibleNodes = nodes.filter(isVisible);
+
+    // Prioritize in-viewport actionable controls so long sidebars never crowd out active buttons/quizzes
+    const scored = visibleNodes.map((el, idx) => {
+      const interactiveAncestor = getNearestInteractiveAncestor(el);
+      const actionable = !interactiveAncestor || isNaturallyInteractive(el) || !!findCodeEditorContext(el);
+      const inVp = isInViewport(el);
+      const score = (inVp ? 4 : 0) + (actionable ? 2 : 0);
+      return { el, idx, score, inVp };
+    });
+    scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+
+    return scored
+      .slice(0, 250)
+      .map(({ el, inVp }) => {
         const text = (
           el.innerText ||
           el.getAttribute('aria-label') ||
@@ -495,8 +605,19 @@
           type,
           text: elText || semanticName || '',
           actionable: isActionable || isEditorContainer,
-          clickable: isNaturallyInteractive(el) || !interactiveAncestor || isEditorContainer
+          clickable: isNaturallyInteractive(el) || !interactiveAncestor || isEditorContainer,
+          in_viewport: inVp
         };
+
+        if (el.checked || el.getAttribute?.('aria-checked') === 'true') {
+          item.checked = true;
+        }
+        if (el.selected || el.getAttribute?.('aria-selected') === 'true') {
+          item.selected = true;
+        }
+        if (el.getAttribute?.('aria-expanded') !== null && el.getAttribute?.('aria-expanded') !== undefined) {
+          item.expanded = el.getAttribute('aria-expanded') === 'true';
+        }
 
         if (semanticName && semanticName !== text) {
           item.accessible_name = semanticName;
@@ -518,11 +639,14 @@
   }
 
   // Lightweight DJB2 semantic hash for stable DOM state tracking
-  // Crucial Hashing Rule: concatenates tag, type/role, and structural signatures. Excludes dynamic target_id, coordinates, and timestamp.
-  function computeSemanticHash(elements) {
-    const raw = (elements || [])
-      .map((el) => `${el.tag || ''}|${el.type || ''}|${el.text || ''}|${el.structural_signature || ''}`)
+  // Includes scroll bucket + visible text digest so genuine scrolling advances state instead of being flagged NO_EFFECT.
+  function computeSemanticHash(elements, scrollInfo = null, visibleText = null) {
+    const elemRaw = (elements || [])
+      .map((el) => `${el.tag || ''}|${el.type || ''}|${el.text || ''}|${el.checked ? '1' : ''}|${el.selected ? '1' : ''}|${el.structural_signature || ''}`)
       .join(';');
+    const scrollBucket = scrollInfo ? Math.floor((scrollInfo.scrollTop || 0) / 120) : 0;
+    const textDigest = Array.isArray(visibleText) ? visibleText.slice(0, 20).join('|') : '';
+    const raw = `${elemRaw}::scroll:${scrollBucket}::text:${textDigest}`;
 
     let hash = 5381;
     for (let i = 0; i < raw.length; i++) {
@@ -533,20 +657,142 @@
   }
 
   function extractVisibleText() {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    const chunks = [];
-    let node;
-    while ((node = walker.nextNode()) && chunks.length < 100) {
-      const t = node.textContent.trim().replace(/\s+/g, ' ');
-      if (t && t.length > 1) chunks.push(t.slice(0, 200));
+    if (typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') {
+      return [];
     }
-    return chunks.slice(0, 100);
+    const roots = collectSearchRoots();
+    const inVpChunks = [];
+    const offVpChunks = [];
+    const seenTexts = new Set();
+
+    for (const root of roots) {
+      const scanRoot = root.body || root;
+      if (!scanRoot) continue;
+      let walker;
+      try {
+        walker = (root.ownerDocument || document).createTreeWalker(scanRoot, NodeFilter.SHOW_TEXT);
+      } catch (_) {
+        continue;
+      }
+      let node;
+      while ((node = walker.nextNode()) && (inVpChunks.length + offVpChunks.length) < 250) {
+        const parent = node.parentElement;
+        if (!parent) continue;
+        const pTag = getSafeTagName(parent);
+        if (pTag === 'script' || pTag === 'style' || pTag === 'noscript' || pTag === 'svg') continue;
+        if (!isVisible(parent)) continue;
+
+        const t = (node.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!t || t.length <= 1 || seenTexts.has(t)) continue;
+        seenTexts.add(t);
+
+        const snippet = t.slice(0, 200);
+        if (isInViewport(parent)) {
+          if (inVpChunks.length < 80) inVpChunks.push(snippet);
+        } else {
+          if (offVpChunks.length < 60) offVpChunks.push(snippet);
+        }
+      }
+    }
+    return [...inVpChunks, ...offVpChunks].slice(0, 120);
+  }
+
+  function getScrollableCandidates() {
+    const candidates = [];
+    const seen = new Set();
+    const roots = collectSearchRoots();
+
+    function addCandidate(el, isDocRoot = false) {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      const scrollHeight = el.scrollHeight || 0;
+      const clientHeight = el.clientHeight || 0;
+      if (scrollHeight <= clientHeight + 8) return;
+
+      if (!isDocRoot) {
+        const style = getComputedStyleSafe(el);
+        const overflowY = style.overflowY || '';
+        if (overflowY !== 'auto' && overflowY !== 'scroll' && overflowY !== 'overlay') return;
+        if (!isVisible(el)) return;
+        const rect = el.getBoundingClientRect?.();
+        if (rect && (rect.width < 180 || rect.height < 120)) return;
+      }
+
+      const rect = el.getBoundingClientRect?.();
+      const area = rect ? Math.round(rect.width * rect.height) : (clientHeight * 800);
+      const scrollTop = el.scrollTop || 0;
+      const canScrollDown = scrollTop + clientHeight < scrollHeight - 2;
+      const canScrollUp = scrollTop > 2;
+      candidates.push({
+        el,
+        isDocRoot,
+        area,
+        scrollTop: Math.round(scrollTop),
+        scrollHeight: Math.round(scrollHeight),
+        clientHeight: Math.round(clientHeight),
+        canScrollDown,
+        canScrollUp,
+        tag: getSafeTagName(el) || 'document'
+      });
+    }
+
+    for (const root of roots) {
+      const doc = root.nodeType === 9 ? root : root.ownerDocument;
+      if (doc?.scrollingElement) {
+        addCandidate(doc.scrollingElement, true);
+      }
+      if (typeof root.querySelectorAll === 'function') {
+        try {
+          const all = root.querySelectorAll('main, section, article, div, [role="main"]');
+          for (const el of all) {
+            addCandidate(el, false);
+          }
+        } catch (_) {}
+      }
+    }
+
+    candidates.sort((a, b) => b.area - a.area);
+    return candidates;
+  }
+
+  function getPrimaryScrollInfo(direction = null) {
+    const candidates = getScrollableCandidates();
+    if (!candidates.length) {
+      const docEl = typeof document !== 'undefined' ? document.scrollingElement : null;
+      return {
+        scrollTop: Math.round((typeof window !== 'undefined' ? window.scrollY : 0) || docEl?.scrollTop || 0),
+        scrollHeight: Math.round(docEl?.scrollHeight || 0),
+        clientHeight: Math.round((typeof window !== 'undefined' ? window.innerHeight : 0) || docEl?.clientHeight || 0),
+        canScrollDown: false,
+        canScrollUp: false,
+        containerTag: 'window'
+      };
+    }
+
+    let picked = candidates[0];
+    if (direction === 'down') {
+      picked = candidates.find((c) => c.canScrollDown) || candidates[0];
+    } else if (direction === 'up') {
+      picked = candidates.find((c) => c.canScrollUp) || candidates[0];
+    }
+    return {
+      scrollTop: picked.scrollTop,
+      scrollHeight: picked.scrollHeight,
+      clientHeight: picked.clientHeight,
+      canScrollDown: picked.canScrollDown,
+      canScrollUp: picked.canScrollUp,
+      containerTag: picked.tag
+    };
   }
 
   function findEl(targetId) {
-    const el = document.querySelector(`[${AGENT_ATTR}="${CSS.escape(targetId)}"]`);
-    if (!el) throw new Error(`No element found for target_id "${targetId}"`);
-    return el;
+    const esc = CSS.escape(targetId);
+    for (const root of collectSearchRoots()) {
+      if (typeof root.querySelector !== 'function') continue;
+      const el = root.querySelector(`[${AGENT_ATTR}="${esc}"]`);
+      if (el) return el;
+    }
+    throw new Error(`No element found for target_id "${targetId}"`);
   }
 
   async function executeAction(action) {
@@ -564,12 +810,27 @@
           }
           return;
         }
-        // Generic resolution: If the targeted element is an inner non-interactive element
-        // (e.g. badge span, icon svg) inside an actionable container (a, button, [role="button"]),
-        // resolve to the actionable container so default navigation and React event dispatchers are invoked properly.
-        const target = (!isNaturallyInteractive(el) && el.closest('a, button, [role="button"], [role="link"], [contenteditable="true"], .monaco-editor, .cm-editor, .CodeMirror, .ace_editor, [role="code"]')) || el;
+        const target = (!isNaturallyInteractive(el) && el.closest?.('a, button, label, [role="button"], [role="link"], [role="radio"], [role="checkbox"], [contenteditable="true"], .monaco-editor, .cm-editor, .CodeMirror, .ace_editor, [role="code"]')) || el;
         if (typeof target.scrollIntoView === 'function') {
           target.scrollIntoView({ block: 'center', behavior: 'instant' });
+        }
+        try {
+          const win = getSafeWindow(target.ownerDocument) || window;
+          if (typeof PointerEvent !== 'undefined') {
+            target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, view: win }));
+          }
+          if (typeof MouseEvent !== 'undefined') {
+            target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: win }));
+          }
+          if (typeof PointerEvent !== 'undefined') {
+            target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, view: win }));
+          }
+          if (typeof MouseEvent !== 'undefined') {
+            target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: win }));
+          }
+        } catch (_) {}
+        if (typeof target.focus === 'function') {
+          try { target.focus({ preventScroll: true }); } catch (_) {}
         }
         target.click();
         return;
@@ -629,7 +890,39 @@
         return;
       }
       case 'scroll': {
-        window.scrollBy({ top: action.direction === 'down' ? 500 : -500, behavior: 'smooth' });
+        const dir = action.direction === 'up' ? -1 : 1;
+        const candidates = getScrollableCandidates();
+        let targetScroller = null;
+
+        if (action.target_id) {
+          try {
+            let el = findEl(action.target_id);
+            while (el && el.scrollHeight <= el.clientHeight + 8) {
+              el = el.parentElement;
+            }
+            if (el) targetScroller = { el, clientHeight: el.clientHeight || 600 };
+          } catch (_) {}
+        }
+
+        if (!targetScroller && candidates.length > 0) {
+          targetScroller = candidates.find((c) => (dir > 0 ? c.canScrollDown : c.canScrollUp)) || candidates[0];
+        }
+
+        if (targetScroller && targetScroller.el) {
+          const el = targetScroller.el;
+          const step = Math.max(350, Math.round((targetScroller.clientHeight || 600) * 0.72)) * dir;
+          if (typeof el.scrollBy === 'function') {
+            el.scrollBy({ top: step, behavior: 'instant' });
+          } else {
+            el.scrollTop = (el.scrollTop || 0) + step;
+          }
+          try {
+            el.dispatchEvent(new Event('scroll', { bubbles: true }));
+          } catch (_) {}
+        } else if (typeof window !== 'undefined' && typeof window.scrollBy === 'function') {
+          window.scrollBy({ top: dir * 550, behavior: 'instant' });
+        }
+        await new Promise((r) => setTimeout(r, 150));
         return;
       }
       case 'wait': {
@@ -953,14 +1246,17 @@
         }
         if (msg.type === 'GET_OBSERVATION') {
           const elements = extractElements();
-          const pageHash = computeSemanticHash(elements);
+          const visibleText = extractVisibleText();
+          const scrollInfo = getPrimaryScrollInfo();
+          const pageHash = computeSemanticHash(elements, scrollInfo, visibleText);
           sendResponse({
             ok: true,
             data: {
               url: location.href,
               title: document.title,
               elements,
-              visibleText: extractVisibleText(),
+              visibleText,
+              scrollInfo,
               pageHash
             }
           });
@@ -982,6 +1278,10 @@
       findCodeEditorContext,
       typeIntoCodeEditor,
       extractElements,
+      extractVisibleText,
+      computeSemanticHash,
+      getScrollableCandidates,
+      getPrimaryScrollInfo,
       executeAction,
       isNaturallyInteractive,
       computeInteractivity,

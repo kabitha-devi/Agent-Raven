@@ -942,6 +942,7 @@ export async function runM6PerceptionFusion(inputs = {}) {
       url: inputs.observation?.url || '',
       title: inputs.observation?.title || '',
       pageHash: inputs.observation?.pageHash || '',
+      scrollInfo: inputs.observation?.scrollInfo || null,
       elements: fusedElements,
       visibleText: visibleTexts,
       visualDetections

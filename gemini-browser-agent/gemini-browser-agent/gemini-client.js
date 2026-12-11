@@ -138,10 +138,13 @@ export class GeminiClient {
 }
 
 function buildSingleActionPrompt(task, observation, treeMemoryContext = '') {
-  const { pageHash, visitCount } = observation;
+  const { pageHash, visitCount, scrollInfo } = observation;
   const elementsText = JSON.stringify(observation.elements || []);
   const visibleText = JSON.stringify(observation.visibleText || []);
   const historyText = JSON.stringify(observation.actionHistory || []);
+  const scrollSummary = scrollInfo
+    ? `scrollTop=${scrollInfo.scrollTop} / scrollHeight=${scrollInfo.scrollHeight} (viewportHeight=${scrollInfo.clientHeight}, canScrollDown=${Boolean(scrollInfo.canScrollDown)}, canScrollUp=${Boolean(scrollInfo.canScrollUp)}, container=${scrollInfo.containerTag || 'window'})`
+    : 'unknown';
 
   const memoryBlock = treeMemoryContext ? `\n${treeMemoryContext}\n` : '';
 
@@ -167,6 +170,9 @@ Current Page State Hash: ${observation.pageHash}
 
 Visits to this exact state: ${observation.visitCount}
 
+SCROLL POSITION:
+${scrollSummary}
+
 INTERACTIVE ELEMENTS (you may only reference a target_id that appears here):
 ${elementsText}
 
@@ -187,7 +193,13 @@ Rules:
 - When the task requires solving a problem or writing code and a code editor (type: "code-editor") is present, use the "type" action on the code editor to insert the complete working solution.
 - Always prefer actionable interactive elements (actionable: true, such as links, buttons, inputs, code-editors) rather than non-actionable nested children (actionable: false, such as badges, icons, or text spans inside an interactive ancestor).
 - A privacy-sanitized visual screenshot of the current page (with all human faces and sensitive personal data strictly blurred locally on-device) is provided alongside the structured elements. Use the visual spatial layout to inform your action selection.
-- CRITICAL: Look at PREVIOUSLY EXECUTED ACTIONS and Tree Memory. If your planned action is identical to a failed or pruned action, DO NOT repeat it. You must choose a different element, scroll, or output "done".
+- MULTI-STEP COURSES, QUIZZES & INTERACTIVE ACTIVITIES:
+  1. Never return "done" early just after waiting or scrolling a couple of times. Only return "done" once you have verified from the visible page/sidebar/progress state that EVERY requested part of the USER TASK (such as completing a module, finishing lessons, completing interactive activities/cards/accordions, and answering & submitting quizzes) is actually completed.
+  2. When reading a long lesson or scrolling page where "canScrollDown=true", scroll down to reveal hidden sections, interactive blocks, "Continue" / "Next" buttons, and embedded quizzes.
+  3. For quizzes and knowledge checks: read the question and choices carefully in VISIBLE TEXT SNIPPETS and the screenshot, click the correct option (radio/checkbox/button/label), and then click "Submit" / "Check Answer" / "Continue".
+  4. For interactive activities (flashcards, tabs, accordions, reveal cards, next/previous steps): click through the interactive elements/tabs/cards until all steps are completed and the next/continue control activates.
+  5. Use sidebar lesson links or "Next" / "Continue" buttons to move between lessons within the requested module.
+- CRITICAL: Look at PREVIOUSLY EXECUTED ACTIONS and Tree Memory. If your planned action is identical to a failed or pruned action, DO NOT repeat it. Choose a different clickable element, scroll (if canScrollDown/canScrollUp is true and not pruned), or only output "done" when the task is genuinely finished or truly impossible.
 
 Return ONLY one of these JSON shapes (every shape MUST include the "thought" field):
 {"thought":"...","action":"click","target_id":"...","iterations_remaining":N}

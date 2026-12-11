@@ -33,7 +33,7 @@ import { runM6PerceptionFusion, getLastM6Result } from './m6-fusion.js';
 import { StateTreeMemory } from './state-tree-memory.js';
 
 const client = new GeminiClient();
-const MAX_ITERATIONS = 25;
+const MAX_ITERATIONS = 60;
 const STEP_DELAY_MS = 400;
 const MAX_STEP_RETRIES = 3;
 
@@ -165,8 +165,11 @@ async function handleMessage(msg, sender) {
       const tabId = sender?.tab?.id || (await resolveTargetTabId(msg.tabId));
       if (!tabId) return { ok: false, error: 'No active tab for editor injection' };
       try {
+        const targetOpts = typeof sender?.frameId === 'number'
+          ? { tabId, frameIds: [sender.frameId] }
+          : { tabId };
         const results = await chrome.scripting.executeScript({
-          target: { tabId },
+          target: targetOpts,
           world: 'MAIN',
           func: (code) => {
             try {
@@ -243,10 +246,18 @@ async function handleMessage(msg, sender) {
 }
 
 // --- Task Lifecycle ---
+async function injectContentScripts(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] });
+  } catch (_allFramesErr) {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+  }
+}
+
 async function startTask(tabId, task) {
   if (!task || !task.trim()) return { ok: false, error: 'Task text is empty.' };
 
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+  await injectContentScripts(tabId);
 
   const initialState = {
     task: task.trim(),
@@ -334,13 +345,18 @@ async function runLoop(tabId) {
       for (let attempt = 1; attempt <= MAX_STEP_RETRIES; attempt++) {
         try {
           let observation;
+          let frameContext = { frameMap: {}, scrollFrames: [] };
           try {
-            observation = await sendToContent(tabId, { type: 'GET_OBSERVATION' });
+            const agg = await collectMultiFrameObservation(tabId);
+            observation = agg.observation;
+            frameContext = agg.frameContext;
           } catch (_obsErr) {
             await waitForTabLoad(tabId);
-            await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+            await injectContentScripts(tabId);
             await sleep(500);
-            observation = await sendToContent(tabId, { type: 'GET_OBSERVATION' });
+            const agg = await collectMultiFrameObservation(tabId);
+            observation = agg.observation;
+            frameContext = agg.frameContext;
           }
 
           // Milestone M4: Local Optical Character Recognition (OCR)
@@ -451,7 +467,7 @@ async function runLoop(tabId) {
             return;
           }
 
-          await sendToContent(tabId, { type: 'EXECUTE_ACTION', action });
+          await executeMultiFrameAction(tabId, action, frameContext);
           stepSucceeded = true;
           break;
         } catch (err) {
@@ -493,7 +509,7 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
   if (state && state.status === 'running' && !state.stopped) {
     await sleep(500);
     try {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      await injectContentScripts(tabId);
     } catch(e) {
       console.warn("Auto-reinject skipped/failed:", e);
     }
@@ -536,9 +552,9 @@ async function fail(tabId, error) {
   await notifyPopup(tabId);
 }
 
-function sendToContent(tabId, message) {
+function sendToContent(tabId, message, frameId = undefined) {
   return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response) => {
+    const callback = (response) => {
       if (chrome.runtime.lastError) {
         reject(new Error(chrome.runtime.lastError.message));
         return;
@@ -548,8 +564,168 @@ function sendToContent(tabId, message) {
         return;
       }
       resolve(response.data);
-    });
+    };
+    if (typeof frameId === 'number') {
+      chrome.tabs.sendMessage(tabId, message, { frameId }, callback);
+    } else {
+      chrome.tabs.sendMessage(tabId, message, callback);
+    }
   });
+}
+
+function hashStrings(str) {
+  let hash = 5381;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) + hash) + str.charCodeAt(i);
+    hash = hash & hash;
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+async function collectMultiFrameObservation(tabId) {
+  let frames = [];
+  try {
+    if (chrome.webNavigation?.getAllFrames) {
+      frames = (await chrome.webNavigation.getAllFrames({ tabId })) || [];
+    }
+  } catch (_) {}
+
+  const validFrames = frames.filter((f) => f && !f.errorOccurred && f.url && !f.url.startsWith('about:blank') && !f.url.startsWith('javascript:'));
+  if (!validFrames.length) {
+    const obs = await sendToContent(tabId, { type: 'GET_OBSERVATION' });
+    const frameMap = {};
+    for (const el of obs.elements || []) {
+      frameMap[el.target_id] = { frameId: 0, localTargetId: el.target_id };
+    }
+    return {
+      observation: obs,
+      frameContext: {
+        frameMap,
+        scrollFrames: obs.scrollInfo ? [{ frameId: 0, ...obs.scrollInfo }] : []
+      }
+    };
+  }
+
+  const frameResults = await Promise.all(
+    validFrames.map(async (f) => {
+      try {
+        const obs = await sendToContent(tabId, { type: 'GET_OBSERVATION' }, f.frameId);
+        return { frameId: f.frameId, obs };
+      } catch (_) {
+        try {
+          await chrome.scripting.executeScript({ target: { tabId, frameIds: [f.frameId] }, files: ['content.js'] });
+          const obs = await sendToContent(tabId, { type: 'GET_OBSERVATION' }, f.frameId);
+          return { frameId: f.frameId, obs };
+        } catch (_retryErr) {
+          return null;
+        }
+      }
+    })
+  );
+
+  const succeeded = frameResults.filter((r) => r && r.obs);
+  if (!succeeded.length) {
+    const obs = await sendToContent(tabId, { type: 'GET_OBSERVATION' });
+    return { observation: obs, frameContext: { frameMap: {}, scrollFrames: [] } };
+  }
+
+  if (succeeded.length === 1 && succeeded[0].frameId === 0) {
+    const obs = succeeded[0].obs;
+    const frameMap = {};
+    for (const el of obs.elements || []) {
+      frameMap[el.target_id] = { frameId: 0, localTargetId: el.target_id };
+    }
+    return {
+      observation: obs,
+      frameContext: {
+        frameMap,
+        scrollFrames: obs.scrollInfo ? [{ frameId: 0, ...obs.scrollInfo }] : []
+      }
+    };
+  }
+
+  // Merge top frame + cross-origin subframes cleanly
+  succeeded.sort((a, b) => a.frameId - b.frameId);
+  const topObs = succeeded.find((r) => r.frameId === 0)?.obs || succeeded[0].obs;
+  const frameMap = {};
+  const mergedElements = [];
+  const seenText = new Set();
+  const mergedText = [];
+  const scrollFrames = [];
+  const frameHashes = [];
+
+  for (const { frameId, obs } of succeeded) {
+    frameHashes.push(`${frameId}:${obs.pageHash || ''}`);
+    if (obs.scrollInfo) {
+      scrollFrames.push({ frameId, ...obs.scrollInfo });
+    }
+    for (const t of obs.visibleText || []) {
+      if (!seenText.has(t) && mergedText.length < 120) {
+        seenText.add(t);
+        mergedText.push(t);
+      }
+    }
+    for (const el of obs.elements || []) {
+      const globalId = frameId === 0 ? el.target_id : `f${frameId}:${el.target_id}`;
+      frameMap[globalId] = { frameId, localTargetId: el.target_id };
+      const cloned = { ...el, target_id: globalId };
+      if (frameId !== 0 && cloned.interactive_ancestor?.target_id) {
+        const ancGlobal = `f${frameId}:${cloned.interactive_ancestor.target_id}`;
+        frameMap[ancGlobal] = { frameId, localTargetId: cloned.interactive_ancestor.target_id };
+        cloned.interactive_ancestor = { ...cloned.interactive_ancestor, target_id: ancGlobal };
+      }
+      mergedElements.push(cloned);
+    }
+  }
+
+  mergedElements.sort((a, b) => {
+    const aScore = (a.in_viewport ? 4 : 0) + (a.actionable ? 2 : 0);
+    const bScore = (b.in_viewport ? 4 : 0) + (b.actionable ? 2 : 0);
+    return bScore - aScore;
+  });
+
+  // Choose primary scroll frame (largest scrollable range, preferring non-zero content iframe when frame 0 is static)
+  scrollFrames.sort((a, b) => {
+    const aRange = Math.max(0, (a.scrollHeight || 0) - (a.clientHeight || 0));
+    const bRange = Math.max(0, (b.scrollHeight || 0) - (b.clientHeight || 0));
+    if (bRange !== aRange) return bRange - aRange;
+    return b.frameId - a.frameId;
+  });
+  const primaryScroll = scrollFrames[0] || topObs.scrollInfo || null;
+
+  return {
+    observation: {
+      url: topObs.url,
+      title: topObs.title,
+      elements: mergedElements.slice(0, 250),
+      visibleText: mergedText,
+      scrollInfo: primaryScroll,
+      pageHash: hashStrings(frameHashes.join('|'))
+    },
+    frameContext: {
+      frameMap,
+      scrollFrames
+    }
+  };
+}
+
+async function executeMultiFrameAction(tabId, action, frameContext = {}) {
+  const frameMap = frameContext.frameMap || {};
+  const scrollFrames = frameContext.scrollFrames || [];
+
+  if (action.target_id && frameMap[action.target_id]) {
+    const { frameId, localTargetId } = frameMap[action.target_id];
+    const routedAction = { ...action, target_id: localTargetId };
+    return sendToContent(tabId, { type: 'EXECUTE_ACTION', action: routedAction }, frameId);
+  }
+
+  if (action.action === 'scroll' && scrollFrames.length > 0) {
+    const dir = action.direction === 'up' ? 'up' : 'down';
+    const targetScrollFrame = scrollFrames.find((sf) => (dir === 'down' ? sf.canScrollDown : sf.canScrollUp)) || scrollFrames[0];
+    return sendToContent(tabId, { type: 'EXECUTE_ACTION', action }, targetScrollFrame.frameId);
+  }
+
+  return sendToContent(tabId, { type: 'EXECUTE_ACTION', action });
 }
 
 async function notifyPopup(tabId) {

@@ -146,7 +146,8 @@ export class StateTreeMemory {
     this.edges.push(edge);
 
     // 1. DETERMINISTIC NODE PRUNING (Self-loop / NO_EFFECT on specific page state)
-    if (outcome === 'NO_EFFECT' && this.nodes[fromHash]) {
+    // Do not permanently blacklist 'wait' on a single NO_EFFECT (videos/async loads may need a wait).
+    if (outcome === 'NO_EFFECT' && action.action !== 'wait' && this.nodes[fromHash]) {
       const fromNode = this.nodes[fromHash];
       const alreadyPruned = fromNode.prunedActions.some(
         (p) => (targetId && p.targetId === targetId) ||
